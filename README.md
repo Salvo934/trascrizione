@@ -1,36 +1,41 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Trascrizione audio (frontend-only)
 
-## Getting Started
+Web app Next.js che trascrive file audio direttamente nel browser usando
+Whisper via [`@huggingface/transformers`](https://huggingface.co/docs/transformers.js).
+Nessun backend: il file audio non lascia mai il tuo dispositivo.
 
-First, run the development server:
+## Caratteristiche
+
+- Import di qualsiasi file audio (mp3, wav, m4a, ogg, flac, webm, aac, opus…)
+- Trascrizione 100% client-side con Whisper (tiny / base / small)
+- Rilevamento automatico della lingua oppure selezione manuale
+- Modalità "trascrivi" oppure "traduci in inglese"
+- Progress del download del modello (cache persistente nel browser)
+- Esecuzione in un **Web Worker**: UI sempre reattiva
+- Export della trascrizione in `.txt` o `.srt` (con timestamp)
+- Copia rapida negli appunti, player audio integrato
+
+## Avvio
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Apri [http://localhost:3000](http://localhost:3000).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Build di produzione
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+npm run build
+npm start
+```
 
-## Learn More
+## Note
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- Al primo utilizzo viene scaricato il modello Whisper scelto (tiny ≈ 40 MB,
+  base ≈ 80 MB, small ≈ 250 MB). Il modello viene poi memorizzato nella cache
+  del browser.
+- Il tempo di trascrizione dipende da lunghezza dell'audio, modello scelto e
+  CPU del dispositivo. Il modello `base` è un buon compromesso.
+- L'app funziona offline dopo il primo download del modello.
