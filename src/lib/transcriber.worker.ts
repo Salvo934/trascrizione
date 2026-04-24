@@ -6,9 +6,10 @@ import {
   type ProgressCallback,
 } from "@huggingface/transformers";
 
-// Keep models cached across sessions in the browser
 env.allowLocalModels = false;
 env.useBrowserCache = true;
+
+const SAMPLE_RATE = 16000;
 
 type InitMessage = { type: "init"; model: string };
 type TranscribeMessage = {
@@ -17,7 +18,6 @@ type TranscribeMessage = {
   model: string;
   language?: string;
   task?: "transcribe" | "translate";
-  returnTimestamps?: boolean;
 };
 
 type Incoming = InitMessage | TranscribeMessage;
@@ -26,17 +26,17 @@ let pipe: AutomaticSpeechRecognitionPipeline | null = null;
 let currentModel: string | null = null;
 let loading: Promise<AutomaticSpeechRecognitionPipeline> | null = null;
 
-async function detectWebGPU(): Promise<boolean> {
-  try {
-    const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown | null> } }).gpu;
-    if (!gpu) return false;
-    const adapter = await gpu.requestAdapter();
-    return !!adapter;
-  } catch {
-    return false;
+function outText(out: unknown): string {
+  if (out && typeof out === "object" && "text" in out) {
+    return String((out as { text: string }).text ?? "").trim();
   }
+  return "";
 }
 
+/**
+ * We only use the WASM + fp32 path: WebGPU + quantizzato spesso resta
+ * appeso o fallisce in modo poco chiaro in diversi browser.
+ */
 async function getPipeline(model: string) {
   if (pipe && currentModel === model) return pipe;
   if (loading && currentModel === model) return loading;
@@ -48,27 +48,24 @@ async function getPipeline(model: string) {
     (self as unknown as Worker).postMessage({ type: "model-progress", data });
   };
 
-  const hasWebGPU = await detectWebGPU();
-  const device: "webgpu" | "wasm" = hasWebGPU ? "webgpu" : "wasm";
-
-  // Per-part dtypes. On WASM the quantized variants of whisper sometimes miss
-  // required scales ("Missing required scale ... weight_merged_0_scale"), so
-  // we stick to fp32 which every ONNX build supports. On WebGPU we use the
-  // fp16 encoder + q4 decoder combo recommended by the transformers.js
-  // whisper-web example.
-  const dtype = hasWebGPU
-    ? { encoder_model: "fp16", decoder_model_merged: "q4" }
-    : { encoder_model: "fp32", decoder_model_merged: "fp32" };
+  const dtype = {
+    encoder_model: "fp32" as const,
+    decoder_model_merged: "fp32" as const,
+  };
 
   loading = pipeline("automatic-speech-recognition", model, {
     progress_callback,
-    device,
+    device: "wasm",
     dtype: dtype as Record<string, "fp32" | "fp16" | "q4">,
   }) as Promise<AutomaticSpeechRecognitionPipeline>;
 
   pipe = await loading;
   loading = null;
-  (self as unknown as Worker).postMessage({ type: "model-ready", model, device });
+  (self as unknown as Worker).postMessage({
+    type: "model-ready",
+    model,
+    device: "wasm",
+  });
   return pipe;
 }
 
@@ -81,23 +78,49 @@ self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
     }
 
     if (msg.type === "transcribe") {
+      if (msg.audio.length === 0) {
+        (self as unknown as Worker).postMessage({
+          type: "error",
+          message: "Audio decodificato vuoto. Prova un altro file o un formato (mp3/wav).",
+        });
+        return;
+      }
+
       const p = await getPipeline(msg.model);
+      const seconds = msg.audio.length / SAMPLE_RATE;
+      if (seconds < 0.3) {
+        (self as unknown as Worker).postMessage({
+          type: "error",
+          message: "Registrazione troppo breve (meno di ~0,3s).",
+        });
+        return;
+      }
 
       const started = performance.now();
       (self as unknown as Worker).postMessage({ type: "transcribe-start" });
 
-      const output = await p(msg.audio, {
-        chunk_length_s: 30,
-        stride_length_s: 5,
+      // Chunk solo se serve: l’algoritmo interno a finestre a volte dà problemi
+      // su tracce corte; sotto 30s una sola passata è più prevedibile.
+      const useChunks = seconds > 32;
+      const baseOpts = {
         language: msg.language,
         task: msg.task ?? "transcribe",
-        return_timestamps: msg.returnTimestamps ?? true,
-      });
+        return_timestamps: false,
+      } as const;
 
+      const output = useChunks
+        ? await p(msg.audio, {
+            ...baseOpts,
+            chunk_length_s: 30,
+            stride_length_s: 5,
+          })
+        : await p(msg.audio, baseOpts);
+
+      const text = outText(output);
       const elapsed = performance.now() - started;
       (self as unknown as Worker).postMessage({
         type: "result",
-        output,
+        output: { text },
         elapsedMs: elapsed,
       });
     }
