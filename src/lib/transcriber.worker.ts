@@ -5,14 +5,16 @@ import {
   type AutomaticSpeechRecognitionPipeline,
   type ProgressCallback,
 } from "@huggingface/transformers";
+import { countWhisperWindows, normalizeWhisperAsr } from "./whisperMerge";
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
 const SAMPLE_RATE = 16000;
-/** Secondi di audio per segmento (sotto la finestra Whisper ~30s; niente overlap = più semplice). */
-const SEGMENT_SECONDS = 28;
-const MIN_SEGMENT_SECONDS = 0.5;
+/** Finestra Whisper in secondi: la pipeline unisce con stride ed evita ripetizioni ai bordi. */
+const CHUNK_LENGTH_S = 30;
+const STRIDE_LENGTH_S = 5;
+const MIN_AUDIO_SECONDS = 0.3;
 
 type InitMessage = { type: "init"; model: string };
 type TranscribeMessage = {
@@ -29,12 +31,7 @@ let pipe: AutomaticSpeechRecognitionPipeline | null = null;
 let currentModel: string | null = null;
 let lastDevice: "webgpu" | "wasm" = "wasm";
 
-function outText(out: unknown): string {
-  if (out && typeof out === "object" && "text" in out) {
-    return String((out as { text: string }).text ?? "").trim();
-  }
-  return "";
-}
+type AsrOut = { text: string; chunks?: { text?: string; timestamp?: [number, number] }[] };
 
 async function detectWebGPU(): Promise<boolean> {
   try {
@@ -126,7 +123,7 @@ self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
       }
 
       const seconds = msg.audio.length / SAMPLE_RATE;
-      if (seconds < 0.3) {
+      if (seconds < MIN_AUDIO_SECONDS) {
         (self as unknown as Worker).postMessage({
           type: "error",
           message: "Registrazione troppo breve (meno di ~0,3s).",
@@ -137,60 +134,35 @@ self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
       const { p } = await getPipeline(msg.model);
       const started = performance.now();
 
-      const segSamples = Math.floor(SEGMENT_SECONDS * SAMPLE_RATE);
-      const minSamples = Math.floor(MIN_SEGMENT_SECONDS * SAMPLE_RATE);
-      const totalSegments = Math.max(1, Math.ceil(msg.audio.length / segSamples));
+      const totalWindows = countWhisperWindows(
+        msg.audio.length,
+        SAMPLE_RATE,
+        CHUNK_LENGTH_S,
+        STRIDE_LENGTH_S,
+      );
 
       (self as unknown as Worker).postMessage({
         type: "transcribe-start",
-        totalSegments,
+        totalSegments: totalWindows,
         totalAudioSec: seconds,
+        unified: true,
       });
 
-      const asrOpts = {
-        language: msg.language,
+      const lang = msg.language?.trim();
+      const out = (await p(msg.audio, {
+        chunk_length_s: CHUNK_LENGTH_S,
+        stride_length_s: STRIDE_LENGTH_S,
+        return_timestamps: true,
         task: msg.task ?? "transcribe",
-        return_timestamps: false,
-      } as const;
+        ...(lang ? { language: lang } : {}),
+      })) as AsrOut;
 
-      const parts: string[] = [];
-      /** Timestamp per riga: allineati al player audio per evidenziazione in sync */
-      const chunks: { timestamp: [number, number | null]; text: string }[] = [];
-      for (let i = 0; i < totalSegments; i++) {
-        const from = i * segSamples;
-        const to = Math.min(from + segSamples, msg.audio.length);
-        if (to - from < minSamples) break;
+      const { text, chunks } = normalizeWhisperAsr(
+        out.text ?? "",
+        out.chunks,
+        seconds,
+      );
 
-        const timeFromSec = from / SAMPLE_RATE;
-        const timeToSec = to / SAMPLE_RATE;
-
-        (self as unknown as Worker).postMessage({
-          type: "segment-progress",
-          segmentIndex: i + 1,
-          totalSegments,
-          timeFromSec,
-          timeToSec,
-        });
-
-        const piece = msg.audio.subarray(from, to);
-        const out = await p(piece, asrOpts);
-        const t = outText(out);
-        if (t) {
-          parts.push(t);
-          chunks.push({ timestamp: [timeFromSec, timeToSec], text: t });
-        }
-
-        const textSoFar = parts.join(" ");
-        (self as unknown as Worker).postMessage({
-          type: "partial",
-          text: textSoFar,
-          chunks: [...chunks],
-          segmentIndex: i + 1,
-          totalSegments,
-        });
-      }
-
-      const text = parts.join(" ").trim();
       const elapsed = performance.now() - started;
       (self as unknown as Worker).postMessage({
         type: "result",

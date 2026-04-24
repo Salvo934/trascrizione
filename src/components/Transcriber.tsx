@@ -54,6 +54,8 @@ export default function Transcriber() {
     current: number;
     total: number;
     totalAudioSec: number;
+    /** Barra a tempo indeterminato (niente aggiornamenti intermedi dal worker). */
+    indeterminate?: boolean;
   } | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
@@ -92,6 +94,8 @@ export default function Transcriber() {
             type: "transcribe-start";
             totalSegments: number;
             totalAudioSec: number;
+            /** Trascrizione in un’unica passata (merge ufficiale Whisper, niente join manuale). */
+            unified?: boolean;
           }
         | {
             type: "segment-progress";
@@ -138,6 +142,7 @@ export default function Transcriber() {
           current: 0,
           total: msg.totalSegments,
           totalAudioSec: msg.totalAudioSec,
+          indeterminate: msg.unified === true,
         });
       } else if (msg.type === "segment-progress") {
         setSegmentProgress((sp) => ({
@@ -583,27 +588,55 @@ export default function Transcriber() {
         <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40 px-4 py-3 space-y-2">
           <div className="flex flex-wrap justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-400">
             <span className="font-medium text-zinc-800 dark:text-zinc-200">
-              Elaborazione a segmenti (~28s ciascuno)
+              {segmentProgress.indeterminate
+                ? "Trascrizione unificata (Whisper con sovrapposizione)"
+                : "Elaborazione a segmenti"}
             </span>
             <span>
-              Parte {segmentProgress.current} / {segmentProgress.total} · durata
-              audio {formatDuration(segmentProgress.totalAudioSec)}
+              {segmentProgress.indeterminate ? (
+                <>
+                  ~{segmentProgress.total} passaggi audio ·{" "}
+                  {formatDuration(segmentProgress.totalAudioSec)} totali
+                </>
+              ) : (
+                <>
+                  Parte {segmentProgress.current} / {segmentProgress.total} ·
+                  durata audio {formatDuration(segmentProgress.totalAudioSec)}
+                </>
+              )}
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200/80 dark:bg-zinc-800">
-            <div
-              className="h-full bg-indigo-500 transition-[width] duration-500"
-              style={{
-                width: `${Math.min(100, (segmentProgress.current / Math.max(1, segmentProgress.total)) * 100)}%`,
-              }}
-            />
+            {segmentProgress.indeterminate ? (
+              <div className="h-full w-full animate-pulse bg-indigo-500" />
+            ) : (
+              <div
+                className="h-full bg-indigo-500 transition-[width] duration-500"
+                style={{
+                  width: `${Math.min(100, (segmentProgress.current / Math.max(1, segmentProgress.total)) * 100)}%`,
+                }}
+              />
+            )}
           </div>
-          <p className="text-sm text-zinc-600 dark:text-zinc-400">
-            Con <strong>WebGPU</strong> (se disponibile) le tracce lunghe sono
-            molto più rapide; altrimenti si usa WebAssembly (più lento). Il testo
-            compare sotto man mano che ogni parte finisce: non chiudere la
-            scheda.
-          </p>
+          {segmentProgress.indeterminate ? (
+            <p className="text-sm text-zinc-600 dark:text-zinc-400">
+              Il testo non è più costruito unendo segmenti scollegati: la libreria
+              fonde l’output con <strong>finestre da 30s</strong> e{" "}
+              <strong>5s di sovrapposizione</strong>, come nelle tracce lunghe
+              ufficiali, così si riducono ripetizioni e incoerenze sui bordi.
+              Scegli la <strong>lingua giusta</strong> (o automatico) e, se
+              servono frasi più pulite, prova il modello <strong>Base</strong> o{" "}
+              <strong>Small</strong>. Al termine il testo compare tutto sotto: non
+              chiudere la scheda.
+            </p>
+          ) : (
+            <p className="text-sm text-zinc-600 dark:text-zinc-400">
+              Con <strong>WebGPU</strong> (se disponibile) le tracce lunghe sono
+              molto più rapide; altrimenti si usa WebAssembly (più lento). Il
+              testo compare sotto man mano che ogni parte finisce: non chiudere
+              la scheda.
+            </p>
+          )}
         </div>
       ) : status.kind === "transcribing" ? (
         <p className="text-sm text-zinc-600 dark:text-zinc-400 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40 px-4 py-3">
