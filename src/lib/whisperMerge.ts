@@ -77,3 +77,43 @@ export function normalizeWhisperAsr(
   const fullText = fromPipeline || fromPhraseChunks;
   return { text: fullText, chunks: out };
 }
+
+const MAX_WORD_OVERLAP = 32;
+
+/**
+ * Unisce il testo del segmento successivo al cumulato rimuovendo
+ * l’eventuale ripetizione a cavallo del taglio (confronto su parole, case-insensitive).
+ */
+export function mergeAdjacentAsrSegments(
+  previous: string,
+  nextRaw: string,
+): { merged: string; added: string } {
+  const a = previous.replace(/\s+/g, " ").trim();
+  const b = nextRaw.replace(/\s+/g, " ").trim();
+  if (!b) {
+    return { merged: a, added: "" };
+  }
+  if (!a) {
+    return { merged: b, added: b };
+  }
+  const aw = a.split(/\s+/);
+  const bw = b.split(/\s+/);
+  const maxK = Math.min(aw.length, bw.length, MAX_WORD_OVERLAP);
+  for (let k = maxK; k >= 1; k--) {
+    let ok = true;
+    for (let j = 0; j < k; j++) {
+      if (aw[aw.length - k + j].toLowerCase() !== bw[j].toLowerCase()) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const rest = bw.slice(k).join(" ");
+      if (!rest) {
+        return { merged: a, added: "" };
+      }
+      return { merged: `${a} ${rest}`, added: rest };
+    }
+  }
+  return { merged: `${a} ${b}`, added: b };
+}
