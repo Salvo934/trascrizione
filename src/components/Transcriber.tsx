@@ -50,8 +50,18 @@ export default function Transcriber() {
   const [task, setTask] = useState<"transcribe" | "translate">("transcribe");
   const [copied, setCopied] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [segmentProgress, setSegmentProgress] = useState<{
+    current: number;
+    total: number;
+    totalAudioSec: number;
+  } | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const activeLineRef = useRef<HTMLLIElement | null>(null);
+  const [audioTime, setAudioTime] = useState(0);
+  /** Evita che eventi tardivi di download modello sovrascrivano “trascrizione in corso”. */
+  const transcriptionLockRef = useRef(false);
   const modelFilesRef = useRef<Map<string, { loaded: number; total: number }>>(
     new Map(),
   );
@@ -64,15 +74,44 @@ export default function Transcriber() {
     );
     workerRef.current = worker;
 
+    const onWorkerError = () => {
+      transcriptionLockRef.current = false;
+      setStatus({
+        kind: "error",
+        message:
+          "Errore nel worker di trascrizione. Ricarica la pagina e riprova.",
+      });
+    };
+    worker.addEventListener("error", onWorkerError);
+
     worker.addEventListener("message", (ev: MessageEvent) => {
       const msg = ev.data as
         | { type: "model-progress"; data: Record<string, unknown> }
-        | { type: "model-ready"; model: string }
-        | { type: "transcribe-start" }
+        | { type: "model-ready"; model: string; device?: string }
+        | {
+            type: "transcribe-start";
+            totalSegments: number;
+            totalAudioSec: number;
+          }
+        | {
+            type: "segment-progress";
+            segmentIndex: number;
+            totalSegments: number;
+            timeFromSec: number;
+            timeToSec: number;
+          }
+        | {
+            type: "partial";
+            text: string;
+            chunks: ChunkWithTs[];
+            segmentIndex: number;
+            totalSegments: number;
+          }
         | { type: "result"; output: WhisperOutput; elapsedMs: number }
         | { type: "error"; message: string };
 
       if (msg.type === "model-progress") {
+        if (transcriptionLockRef.current) return;
         const d = msg.data as {
           status?: string;
           file?: string;
@@ -93,16 +132,48 @@ export default function Transcriber() {
           setStatus({ kind: "loading-model", loaded, total, file: d.file });
         }
       } else if (msg.type === "transcribe-start") {
+        transcriptionLockRef.current = true;
         setStatus({ kind: "transcribing" });
+        setSegmentProgress({
+          current: 0,
+          total: msg.totalSegments,
+          totalAudioSec: msg.totalAudioSec,
+        });
+      } else if (msg.type === "segment-progress") {
+        setSegmentProgress((sp) => ({
+          current: msg.segmentIndex,
+          total: msg.totalSegments,
+          totalAudioSec: sp?.totalAudioSec ?? 0,
+        }));
+      } else if (msg.type === "partial") {
+        setResult({ text: msg.text, chunks: msg.chunks });
+        setSegmentProgress((sp) => ({
+          current: msg.segmentIndex,
+          total: msg.totalSegments,
+          totalAudioSec: sp?.totalAudioSec ?? 0,
+        }));
       } else if (msg.type === "result") {
-        setResult(msg.output);
+        transcriptionLockRef.current = false;
+        setSegmentProgress(null);
+        const out = msg.output;
+        const t = out.text?.trim() ?? "";
+        if (!t) {
+          setResult({
+            text: "Nessun parlato riconosciuto. Controlla volume, rumore di fondo, oppure prova “Rilevamento automatico” nella lingua o il modello Tiny.",
+          });
+        } else {
+          setResult(out);
+        }
         setStatus({ kind: "done", elapsedSec: msg.elapsedMs / 1000 });
       } else if (msg.type === "error") {
+        transcriptionLockRef.current = false;
+        setSegmentProgress(null);
         setStatus({ kind: "error", message: msg.message });
       }
     });
 
     return () => {
+      worker.removeEventListener("error", onWorkerError);
       worker.terminate();
       workerRef.current = null;
     };
@@ -146,6 +217,7 @@ export default function Transcriber() {
   const start = async () => {
     if (!file || !workerRef.current) return;
     setResult(null);
+    setSegmentProgress(null);
     modelFilesRef.current.clear();
     setStatus({ kind: "decoding" });
     try {
@@ -157,11 +229,12 @@ export default function Transcriber() {
           model,
           language: language || undefined,
           task,
-          returnTimestamps: true,
         },
         [samples.buffer],
       );
     } catch (err) {
+      transcriptionLockRef.current = false;
+      setSegmentProgress(null);
       setStatus({
         kind: "error",
         message:
@@ -173,6 +246,8 @@ export default function Transcriber() {
   };
 
   const reset = () => {
+    transcriptionLockRef.current = false;
+    setSegmentProgress(null);
     setFile(null);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     setAudioUrl(null);
@@ -327,6 +402,19 @@ export default function Transcriber() {
     return Math.min(100, Math.round((status.loaded / status.total) * 100));
   }, [status]);
 
+  const activeChunkIndex = useMemo(
+    () => findActiveChunkIndex(result?.chunks, audioTime),
+    [result?.chunks, audioTime],
+  );
+
+  useEffect(() => {
+    if (activeChunkIndex < 0) return;
+    activeLineRef.current?.scrollIntoView({
+      block: "nearest",
+      behavior: "smooth",
+    });
+  }, [activeChunkIndex]);
+
   const isBusy =
     status.kind === "decoding" ||
     status.kind === "loading-model" ||
@@ -408,7 +496,15 @@ export default function Transcriber() {
       </label>
 
       {audioUrl ? (
-        <audio src={audioUrl} controls className="w-full rounded-lg" />
+        <audio
+          ref={audioRef}
+          src={audioUrl}
+          controls
+          className="w-full rounded-lg"
+          onTimeUpdate={(e) => setAudioTime(e.currentTarget.currentTime)}
+          onSeeking={(e) => setAudioTime(e.currentTarget.currentTime)}
+          onPlay={(e) => setAudioTime(e.currentTarget.currentTime)}
+        />
       ) : null}
 
       {/* Options */}
@@ -483,6 +579,38 @@ export default function Transcriber() {
         ) : null}
       </div>
 
+      {status.kind === "transcribing" && segmentProgress ? (
+        <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40 px-4 py-3 space-y-2">
+          <div className="flex flex-wrap justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+            <span className="font-medium text-zinc-800 dark:text-zinc-200">
+              Elaborazione a segmenti (~28s ciascuno)
+            </span>
+            <span>
+              Parte {segmentProgress.current} / {segmentProgress.total} · durata
+              audio {formatDuration(segmentProgress.totalAudioSec)}
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200/80 dark:bg-zinc-800">
+            <div
+              className="h-full bg-indigo-500 transition-[width] duration-500"
+              style={{
+                width: `${Math.min(100, (segmentProgress.current / Math.max(1, segmentProgress.total)) * 100)}%`,
+              }}
+            />
+          </div>
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">
+            Con <strong>WebGPU</strong> (se disponibile) le tracce lunghe sono
+            molto più rapide; altrimenti si usa WebAssembly (più lento). Il testo
+            compare sotto man mano che ogni parte finisce: non chiudere la
+            scheda.
+          </p>
+        </div>
+      ) : status.kind === "transcribing" ? (
+        <p className="text-sm text-zinc-600 dark:text-zinc-400 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40 px-4 py-3">
+          Avvio trascrizione…
+        </p>
+      ) : null}
+
       {/* Status / progress */}
       {status.kind === "loading-model" ? (
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4">
@@ -518,10 +646,15 @@ export default function Transcriber() {
       {result ? (
         <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
           <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 px-4 py-3">
-            <div className="text-sm font-medium text-zinc-800 dark:text-zinc-100">
-              Trascrizione
+            <div className="text-sm font-medium text-zinc-800 dark:text-zinc-100 flex flex-wrap items-center gap-2">
+              <span>Trascrizione</span>
+              {status.kind === "transcribing" ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 dark:bg-indigo-900/50 px-2 py-0.5 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+                  In aggiornamento
+                </span>
+              ) : null}
               {status.kind === "done" ? (
-                <span className="ml-2 text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
                   {formatDuration(status.elapsedSec)}
                 </span>
               ) : null}
@@ -561,18 +694,37 @@ export default function Transcriber() {
           </div>
           <div className="p-4 max-h-[50vh] overflow-auto">
             {result.chunks?.length ? (
-              <ul className="space-y-2">
-                {result.chunks.map((c, i) => (
-                  <li key={i} className="flex gap-3 text-sm leading-relaxed">
-                    <span className="shrink-0 font-mono text-xs text-zinc-400 dark:text-zinc-500 w-20 pt-0.5">
-                      {formatDuration(c.timestamp[0])}
-                    </span>
-                    <span className="text-zinc-800 dark:text-zinc-100">
-                      {c.text.trim()}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <div className="space-y-2">
+                {audioUrl ? (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Durante la riproduzione, la riga in evidenza segue l’istante
+                    corrente del player sopra.
+                  </p>
+                ) : null}
+                <ul className="space-y-2">
+                  {result.chunks.map((c, i) => {
+                    const active = i === activeChunkIndex;
+                    return (
+                      <li
+                        key={i}
+                        ref={active ? activeLineRef : undefined}
+                        className={`flex gap-3 text-sm leading-relaxed rounded-lg px-2 -mx-2 py-1.5 transition-colors ${
+                          active
+                            ? "bg-indigo-50 dark:bg-indigo-950/50 ring-1 ring-indigo-200 dark:ring-indigo-800"
+                            : ""
+                        }`}
+                      >
+                        <span className="shrink-0 font-mono text-xs text-zinc-400 dark:text-zinc-500 w-20 pt-0.5">
+                          {formatDuration(c.timestamp[0])}
+                        </span>
+                        <span className="text-zinc-800 dark:text-zinc-100">
+                          {c.text.trim()}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
             ) : (
               <p className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-800 dark:text-zinc-100">
                 {text}
@@ -642,6 +794,24 @@ function Spinner() {
       />
     </svg>
   );
+}
+
+/** Indice del chunk il cui intervallo `[t0, t1)` contiene `t` (ultimo chunk chiuso a destra su `t1`). */
+function findActiveChunkIndex(
+  chunks: ChunkWithTs[] | undefined,
+  t: number,
+): number {
+  if (!chunks?.length) return -1;
+  for (let i = 0; i < chunks.length; i++) {
+    const t0 = chunks[i].timestamp[0];
+    const t1 = chunks[i].timestamp[1] ?? t0;
+    if (i < chunks.length - 1) {
+      if (t >= t0 && t < t1) return i;
+    } else if (t >= t0 && t <= t1) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function toSrtTs(sec: number): string {

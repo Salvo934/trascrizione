@@ -10,6 +10,9 @@ env.allowLocalModels = false;
 env.useBrowserCache = true;
 
 const SAMPLE_RATE = 16000;
+/** Secondi di audio per segmento (sotto la finestra Whisper ~30s; niente overlap = più semplice). */
+const SEGMENT_SECONDS = 28;
+const MIN_SEGMENT_SECONDS = 0.5;
 
 type InitMessage = { type: "init"; model: string };
 type TranscribeMessage = {
@@ -24,7 +27,7 @@ type Incoming = InitMessage | TranscribeMessage;
 
 let pipe: AutomaticSpeechRecognitionPipeline | null = null;
 let currentModel: string | null = null;
-let loading: Promise<AutomaticSpeechRecognitionPipeline> | null = null;
+let lastDevice: "webgpu" | "wasm" = "wasm";
 
 function outText(out: unknown): string {
   if (out && typeof out === "object" && "text" in out) {
@@ -33,13 +36,28 @@ function outText(out: unknown): string {
   return "";
 }
 
+async function detectWebGPU(): Promise<boolean> {
+  try {
+    const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown | null> } }).gpu;
+    if (!gpu) return false;
+    const adapter = await gpu.requestAdapter();
+    return !!adapter;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * We only use the WASM + fp32 path: WebGPU + quantizzato spesso resta
- * appeso o fallisce in modo poco chiaro in diversi browser.
+ * Carica Whisper: prova WebGPU + fp32 (necessario per tracce lunghe in tempi umani), altrimenti WASM.
+ * Niente quantizzazione q4 (errori ONNX su alcuni browser).
  */
-async function getPipeline(model: string) {
-  if (pipe && currentModel === model) return pipe;
-  if (loading && currentModel === model) return loading;
+async function getPipeline(model: string): Promise<{
+  p: AutomaticSpeechRecognitionPipeline;
+  device: "webgpu" | "wasm";
+}> {
+  if (pipe && currentModel === model) {
+    return { p: pipe, device: lastDevice };
+  }
 
   currentModel = model;
   pipe = null;
@@ -52,21 +70,42 @@ async function getPipeline(model: string) {
     encoder_model: "fp32" as const,
     decoder_model_merged: "fp32" as const,
   };
-
-  loading = pipeline("automatic-speech-recognition", model, {
+  const baseOpts = {
     progress_callback,
-    device: "wasm",
     dtype: dtype as Record<string, "fp32" | "fp16" | "q4">,
-  }) as Promise<AutomaticSpeechRecognitionPipeline>;
+  };
 
-  pipe = await loading;
-  loading = null;
+  const run = (device: "webgpu" | "wasm") =>
+    pipeline("automatic-speech-recognition", model, {
+      ...baseOpts,
+      device,
+    }) as Promise<AutomaticSpeechRecognitionPipeline>;
+
+  if (await detectWebGPU()) {
+    try {
+      const p = await run("webgpu");
+      pipe = p;
+      lastDevice = "webgpu";
+      (self as unknown as Worker).postMessage({
+        type: "model-ready",
+        model,
+        device: "webgpu",
+      });
+      return { p, device: "webgpu" };
+    } catch {
+      pipe = null;
+    }
+  }
+
+  const p = await run("wasm");
+  pipe = p;
+  lastDevice = "wasm";
   (self as unknown as Worker).postMessage({
     type: "model-ready",
     model,
     device: "wasm",
   });
-  return pipe;
+  return { p, device: "wasm" };
 }
 
 self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
@@ -86,7 +125,6 @@ self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
         return;
       }
 
-      const p = await getPipeline(msg.model);
       const seconds = msg.audio.length / SAMPLE_RATE;
       if (seconds < 0.3) {
         (self as unknown as Worker).postMessage({
@@ -96,31 +134,67 @@ self.addEventListener("message", async (event: MessageEvent<Incoming>) => {
         return;
       }
 
+      const { p } = await getPipeline(msg.model);
       const started = performance.now();
-      (self as unknown as Worker).postMessage({ type: "transcribe-start" });
 
-      // Chunk solo se serve: l’algoritmo interno a finestre a volte dà problemi
-      // su tracce corte; sotto 30s una sola passata è più prevedibile.
-      const useChunks = seconds > 32;
-      const baseOpts = {
+      const segSamples = Math.floor(SEGMENT_SECONDS * SAMPLE_RATE);
+      const minSamples = Math.floor(MIN_SEGMENT_SECONDS * SAMPLE_RATE);
+      const totalSegments = Math.max(1, Math.ceil(msg.audio.length / segSamples));
+
+      (self as unknown as Worker).postMessage({
+        type: "transcribe-start",
+        totalSegments,
+        totalAudioSec: seconds,
+      });
+
+      const asrOpts = {
         language: msg.language,
         task: msg.task ?? "transcribe",
         return_timestamps: false,
       } as const;
 
-      const output = useChunks
-        ? await p(msg.audio, {
-            ...baseOpts,
-            chunk_length_s: 30,
-            stride_length_s: 5,
-          })
-        : await p(msg.audio, baseOpts);
+      const parts: string[] = [];
+      /** Timestamp per riga: allineati al player audio per evidenziazione in sync */
+      const chunks: { timestamp: [number, number | null]; text: string }[] = [];
+      for (let i = 0; i < totalSegments; i++) {
+        const from = i * segSamples;
+        const to = Math.min(from + segSamples, msg.audio.length);
+        if (to - from < minSamples) break;
 
-      const text = outText(output);
+        const timeFromSec = from / SAMPLE_RATE;
+        const timeToSec = to / SAMPLE_RATE;
+
+        (self as unknown as Worker).postMessage({
+          type: "segment-progress",
+          segmentIndex: i + 1,
+          totalSegments,
+          timeFromSec,
+          timeToSec,
+        });
+
+        const piece = msg.audio.subarray(from, to);
+        const out = await p(piece, asrOpts);
+        const t = outText(out);
+        if (t) {
+          parts.push(t);
+          chunks.push({ timestamp: [timeFromSec, timeToSec], text: t });
+        }
+
+        const textSoFar = parts.join(" ");
+        (self as unknown as Worker).postMessage({
+          type: "partial",
+          text: textSoFar,
+          chunks: [...chunks],
+          segmentIndex: i + 1,
+          totalSegments,
+        });
+      }
+
+      const text = parts.join(" ").trim();
       const elapsed = performance.now() - started;
       (self as unknown as Worker).postMessage({
         type: "result",
-        output: { text },
+        output: { text, chunks },
         elapsedMs: elapsed,
       });
     }
