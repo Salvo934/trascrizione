@@ -1,6 +1,62 @@
 const TARGET_SAMPLE_RATE = 16000;
 
 /**
+ * Reads a File into an ArrayBuffer, with a FileReader fallback for browsers
+ * (typically Safari / macOS WebKit) that fail `file.arrayBuffer()` on files
+ * from iCloud Drive, external drives or when the disk reference was
+ * invalidated between selection and read.
+ */
+async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  try {
+    return await file.arrayBuffer();
+  } catch (err) {
+    // Fallback 1: FileReader
+    try {
+      return await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+          else reject(new Error("FileReader non ha restituito un ArrayBuffer."));
+        };
+        reader.onerror = () =>
+          reject(reader.error ?? new Error("Errore FileReader"));
+        reader.readAsArrayBuffer(file);
+      });
+    } catch {
+      // Fallback 2: stream + concatenation (handles huge files too)
+      if (typeof file.stream === "function") {
+        const reader = file.stream().getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        let streamDone = false;
+        while (!streamDone) {
+          const { value, done } = await reader.read();
+          if (done) {
+            streamDone = true;
+            break;
+          }
+          if (value) {
+            chunks.push(value);
+            total += value.byteLength;
+          }
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        return merged.buffer;
+      }
+      const cause = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Impossibile leggere il file. Se si trova su iCloud Drive o su un disco esterno, prova a copiarlo sul Desktop e riseleziona. (${cause})`,
+      );
+    }
+  }
+}
+
+/**
  * Decodes an audio file to a mono Float32Array at 16kHz,
  * the input format expected by Whisper.
  */
@@ -8,7 +64,7 @@ export async function decodeAudioFile(file: File): Promise<{
   samples: Float32Array;
   durationSec: number;
 }> {
-  const arrayBuffer = await file.arrayBuffer();
+  const arrayBuffer = await readFileAsArrayBuffer(file);
 
   const AudioCtx: typeof AudioContext =
     window.AudioContext ??
@@ -23,6 +79,11 @@ export async function decodeAudioFile(file: File): Promise<{
   let decoded: AudioBuffer;
   try {
     decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+  } catch (err) {
+    const cause = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Formato audio non supportato dal browser. Prova a convertire il file in mp3 o wav. (${cause})`,
+    );
   } finally {
     await ctx.close().catch(() => {});
   }

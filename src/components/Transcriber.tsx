@@ -23,9 +23,9 @@ type Status =
   | { kind: "error"; message: string };
 
 const MODELS = [
-  { id: "Xenova/whisper-tiny", label: "Tiny (~40 MB, veloce)" },
-  { id: "Xenova/whisper-base", label: "Base (~80 MB, consigliato)" },
-  { id: "Xenova/whisper-small", label: "Small (~250 MB, più preciso)" },
+  { id: "onnx-community/whisper-tiny", label: "Tiny (~40 MB, veloce)" },
+  { id: "onnx-community/whisper-base", label: "Base (~80 MB, consigliato)" },
+  { id: "onnx-community/whisper-small", label: "Small (~250 MB, più preciso)" },
 ];
 
 const LANGUAGES = [
@@ -166,7 +166,7 @@ export default function Transcriber() {
         kind: "error",
         message:
           err instanceof Error
-            ? `Errore decodifica audio: ${err.message}`
+            ? err.message
             : "Errore durante la decodifica audio.",
       });
     }

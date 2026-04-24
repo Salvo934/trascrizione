@@ -26,6 +26,17 @@ let pipe: AutomaticSpeechRecognitionPipeline | null = null;
 let currentModel: string | null = null;
 let loading: Promise<AutomaticSpeechRecognitionPipeline> | null = null;
 
+async function detectWebGPU(): Promise<boolean> {
+  try {
+    const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown | null> } }).gpu;
+    if (!gpu) return false;
+    const adapter = await gpu.requestAdapter();
+    return !!adapter;
+  } catch {
+    return false;
+  }
+}
+
 async function getPipeline(model: string) {
   if (pipe && currentModel === model) return pipe;
   if (loading && currentModel === model) return loading;
@@ -34,20 +45,30 @@ async function getPipeline(model: string) {
   pipe = null;
 
   const progress_callback: ProgressCallback = (data) => {
-    // Forward all progress events (download, init, ready)
     (self as unknown as Worker).postMessage({ type: "model-progress", data });
   };
 
+  const hasWebGPU = await detectWebGPU();
+  const device: "webgpu" | "wasm" = hasWebGPU ? "webgpu" : "wasm";
+
+  // Per-part dtypes. On WASM the quantized variants of whisper sometimes miss
+  // required scales ("Missing required scale ... weight_merged_0_scale"), so
+  // we stick to fp32 which every ONNX build supports. On WebGPU we use the
+  // fp16 encoder + q4 decoder combo recommended by the transformers.js
+  // whisper-web example.
+  const dtype = hasWebGPU
+    ? { encoder_model: "fp16", decoder_model_merged: "q4" }
+    : { encoder_model: "fp32", decoder_model_merged: "fp32" };
+
   loading = pipeline("automatic-speech-recognition", model, {
     progress_callback,
-    // WASM is the safest default; browsers with WebGPU will still run fine
-    device: "wasm",
-    dtype: "q8",
+    device,
+    dtype: dtype as Record<string, "fp32" | "fp16" | "q4">,
   }) as Promise<AutomaticSpeechRecognitionPipeline>;
 
   pipe = await loading;
   loading = null;
-  (self as unknown as Worker).postMessage({ type: "model-ready", model });
+  (self as unknown as Worker).postMessage({ type: "model-ready", model, device });
   return pipe;
 }
 

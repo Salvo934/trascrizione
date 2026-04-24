@@ -1,16 +1,17 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
 
+const projectRoot = path.dirname(fileURLToPath(import.meta.url));
+
 const nextConfig: NextConfig = {
-  // Keep onnxruntime / sharp out of the server bundle: transformers.js runs
-  // only in the browser in this project.
   serverExternalPackages: [
     "@huggingface/transformers",
     "onnxruntime-node",
     "sharp",
   ],
   turbopack: {
-    root: path.resolve(__dirname),
+    root: projectRoot,
   },
 };
 
